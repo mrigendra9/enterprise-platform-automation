@@ -1,0 +1,10 @@
+resource "azurerm_subnet" "this" {
+  for_each = var.subnets
+
+  name                 = each.value.name
+  resource_group_name  = var.rg_name
+  virtual_network_name = var.vnet_name
+  address_prefixes     = [each.value.address_prefix]
+
+  # Note: subnet resource does not support tags directly
+}

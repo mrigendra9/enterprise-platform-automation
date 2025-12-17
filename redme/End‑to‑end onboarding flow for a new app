@@ -1,0 +1,153 @@
+ End‑to‑end onboarding flow for a new app (using this framework)
+Let’s define a concrete scenario:
+New app: billing-api
+Needs: Web App (App Service), AKS deployment later, KV secrets, Storage logs, Monitoring, Backup for VM (if any), Private access only.
+
+I’ll keep it stepwise and practical.
+
+Step 1: Decide where the app lives
+Questions to answer:
+- Env: dev / qa / prod → e.g., dev.
+- Landing zone / subscription: which spoke or hub? For shared platform API, likely hub RG (rg-hub-dev) or a spoke RG.
+- Compute type:
+- Only App Service + AKS?
+- Or VM also?
+Assume initially: App Service in hub RG + AKS later.
+
+Step 2: Identity & access setup (Layer 3)
+- Create a new UAMI (if needed) in user_assigned_identities_m2tfvars (envs/dev/terraform.tfvars):
+user_assigned_identities_m2tfvars = {
+  platform_automation = { ...existing... }
+
+  billing_api_identity = {
+    name     = "uami-billing-api-dev"
+    rg_name  = "rg-hub-dev"
+    location = "westindia"
+  }
+}
+- Assign roles (Layer 3) for this UAMI:
+- KV Secrets User on required Key Vault.
+- Storage Blob Data Reader/Contributor if needed.
+- Example in role_assignments_m2tfvars:
+role_assignments_m2tfvars = {
+  # existing...
+  billing_api_kv_access = {
+    principal_id       = module.user_assigned_identities.principal_ids["billing_api_identity"]
+    role_definition_id = "/subscriptions/<sub-id>/providers/Microsoft.Authorization/roleDefinitions/<KeyVault-Secrets-User-ID>"
+    scope              = module.key_vaults.key_vault_ids["platform_kv"]
+  }
+}
+Terraform apply → identity created + RBAC wired.Step 3: Data & secrets baseline (Layer 6)- Ensure storage + KV exist (likely already from platform layer).
+- If app needs a separate storage account:
+- Add to storage_accounts_m2tfvars:
+storage_accounts_m2tfvars = {
+  platform_logs = { ... }
+
+  billing_api_data = {
+    name                      = "stbillingapidev001"
+    rg_name                   = "rg-hub-dev"
+    location                  = "westindia"
+    account_tier              = "Standard"
+    account_replication_type  = "LRS"
+    kind                      = "StorageV2"
+    allow_blob_public_access  = false
+    enable_https_traffic_only = true
+  }
+}
+
+
+- If app uses private endpoints for KV/Storage, relevant PEs + DNS zones are already handled by Layer 6 patterns.
+Step 4: App Service Plan for the app (Layer 7)In app_service_plans_m2tfvars:app_service_plans_m2tfvars = {
+  platform_web_linux = { ... }
+
+  billing_api_plan = {
+    name     = "asp-billing-api-dev"
+    rg_name  = "rg-hub-dev"
+    location = "westindia"
+    kind     = "Linux"
+    sku_tier = "P1v3"
+    sku_size = "P1v3"
+    reserved = true
+  }
+}
+Step 5: App Service (Web App) definition (Layer 7)In app_services_m2tfvars:app_services_m2tfvars = {
+  platform_webapi = { ... }
+
+  billing_api = {
+    name                 = "app-billing-api-dev"
+    rg_name              = "rg-hub-dev"
+    location             = "westindia"
+    app_service_plan_key = "billing_api_plan"
+    https_only           = true
+
+    identity = {
+      type     = "UserAssigned"
+      uami_ids = [
+        module.user_assigned_identities.identity_ids["billing_api_identity"]
+      ]
+    }
+
+    app_settings = {
+      "ASPNETCORE_ENVIRONMENT" = "Development"
+      "KEYVAULT_URI"           = module.key_vaults.key_vault_uris["platform_kv"]
+      "STORAGE_ACCOUNT_URL"    = module.storage_accounts.storage_primary_endpoints["billing_api_data"]
+    }
+
+    connection_strings = {}
+  }
+}
+Terraform apply → App Service + identity + tags created.Step 6: Private endpoint for the Web App (optional but recommended)If you want billing-api to be accessible only privately:- Ensure privatelink.azurewebsites.net zone exists in private_dns_zones_m2tfvars.
+- Add Web App private endpoint in app_private_endpoints_m2tfvars:
+app_private_endpoints_m2tfvars = {
+  # existing...
+  billing_api_pe = {
+    name                 = "pe-app-billing-api-dev"
+    rg_name              = "rg-hub-dev"
+    location             = "westindia"
+    subnet_id            = module.hub_subnets.subnet_ids["shared"]
+    target_resource_id   = module.app_services.app_service_ids["billing_api"]
+    subresource_names    = ["sites"]
+    private_dns_zone_keys = ["webapp"]  # key for privatelink.azurewebsites.net
+  }
+}
+Terraform apply → private endpoint created, DNS zone group attached.Step 7: Observability hookup (Layer 9)- Ensure log_analytics_workspaces_m2tfvars and application_insights_m2tfvars have a workspace + App Insights for platform/apps.
+- Use module.application_insights.instrumentation_keys in app settings:
+- Update billing_api app settings:
+"APPINSIGHTS_INSTRUMENTATIONKEY" = module.application_insights.instrumentation_keys["platform_appinsights"]
+
+
+- Add diagnostic setting for the Web App in diagnostic_settings_m2tfvars (optional but good):
+diagnostic_settings_m2tfvars = {
+  # existing...
+  billing_api_diag = {
+    name               = "diag-app-billing-api-dev"
+    target_resource_id = module.app_services.app_service_ids["billing_api"]
+    workspace_key      = "platform_law"
+    log_categories     = ["AppServiceHTTPLogs", "AppServiceConsoleLogs"]
+    metric_categories  = ["AllMetrics"]
+  }
+}
+Terraform apply → logs & metrics flowing to LAW.Step 8: Cost / governance alignment (Layer 10)If this app has its own budget/watch:- You might add a cost budget specifically for its RG (or entire subscription already covered).
+- If app‑specific policy needed (e.g., require HTTPS, enforce TLS >= 1.2), you can use extra_policy_assignments_m2tfvars with scope = that App Service RG or the subscription.
+Step 9: (Optional) AKS deployment path for the same appIf billing-api should also run on AKS later:- Add a new AKS node pool or reuse existing one.
+- Use the same UAMI or a new one.
+- Use ACR (from Layer 5) to store images, RBAC wired via Layer 3.
+- Deployment is done via CI/CD, but infra is already ready.
+Step 10: DR and backup (Layer 8)If billing-api uses a VM component (e.g., self‑hosted agent, worker):- Ensure VM is defined in virtual_machines_m2tfvars.
+- Add it to vm_backup_protected_items_m2tfvars:
+vm_backup_protected_items_m2tfvars = {
+  vm1_protection = { ... }
+
+  billing_worker_protection = {
+    vault_key  = "platform_rsv"
+    policy_key = "platform_daily"
+    vm_id      = module.virtual_machines.linux_vm_ids["billing_worker"]
+  }
+}
+Terraform apply → backup protection wired.Step 11: What changes when a new app comes?To onboard any new app (web / func / VM / AKS), you typically only:- Add / adjust:
+- One or more identity entries (Layer 3).
+- App/Func/VM/AKS entries in corresponding *_m2tfvars.
+- Optional private endpoints entries.
+- Optional policy/alert/budget entries.
+No module logic change. Bas tfvars/config change hota hai.If you want, next step me main:- “Is pura framework ka concise README.md draft bana sakta hoon, jo repo ke root me jayega”
+jisme usage, layers, aur onboarding steps short form me hon.

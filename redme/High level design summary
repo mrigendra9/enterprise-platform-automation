@@ -1,0 +1,150 @@
+1. High level design summary (Layer 0–10)
+1.1 Overall architecture
+- Model: Azure enterprise landing zone, hub‑and‑spoke friendly, CAF + Zero‑Trust aligned.
+- Structure:
+- envs/<env> → Environment wiring (dev/qa/prod)
+- modules/<resource_type> → Reusable Terraform modules per resource
+- Design principles:
+- Mandatory tags at env level, inherited by all resources.
+- Map‑driven configuration (*_m2tfvars) → easy to add/change resources without touching module logic.
+- Clear separation of concerns into Layers 0–10.
+
+1.2 Layer‑wise summary
+Layer 0 – Governance foundation
+- Scope: Tenant root / management groups / policy at MG level.
+- Key components:
+- Management Group hierarchy (platform, landing_zones, sandbox, etc.).
+- Policy assignments at MG level (allowed locations, mandatory tags, etc.).
+- Purpose:
+- Establish global governance boundaries.
+- Ensure policies apply top‑down to all subscriptions.
+
+Layer 1 – Core platform (Hub)
+- Scope: Hub subscription core networking + base RG.
+- Key components:
+- Hub Resource Group.
+- Hub Virtual Network.
+- Subnets (Firewall, Gateway, Shared, Bastion, etc.).
+- Route Tables, Routes, Associations.
+- Network Watcher.
+- Public IPs (Firewall, Bastion, etc.).
+- Purpose:
+- Provide standardized network fabric and hub RG for shared services.
+- Prepare space for security, connectivity, and shared workloads.
+
+Layer 2 – Network security & edge
+- Scope: Network‑level security controls and perimeter.
+- Key components:
+- NSGs (subnet + NIC level) + rules.
+- ASGs + NIC associations.
+- Azure Firewall (with dedicated subnet + PIP).
+- VNet peering skeleton (hub → spoke).
+- Purpose:
+- Enforce micro‑segmentation and traffic control.
+- Centralize outbound/inbound rules via Firewall.
+- Provide ASG abstraction for app tiers (web/app/db).
+
+Layer 3 – Identity & RBAC
+- Scope: Identities and role assignments.
+- Key components:
+- User Assigned Managed Identities (UAMI) for platform / workloads.
+- Custom role definitions.
+- Role assignments at subscription/RG/resource scopes.
+- Purpose:
+- Implement least‑privilege access.
+- Decouple identity from compute (VM / AKS / App / Function).
+- Enable identity‑based access to KV, storage, ACR, etc.
+
+Layer 4 – Compute (IaaS)
+- Scope: VM‑based workloads.
+- Key components:
+- NICs (subnet + NSG + ASG aware).
+- Linux/Windows VMs (multiple NIC support pattern).
+- VM identity integration (UserAssigned/SystemAssigned).
+- Purpose:
+- Standardized VM provisioning model.
+- All VMs inherit tags, network controls, identity, and can be easily attached to backup/monitoring.
+
+Layer 5 – Containers (AKS + ACR)
+- Scope: Container workloads and image repositories.
+- Key components:
+- Azure Container Registry (ACR).
+- AKS clusters (UAMI‑aware, VNet‑integrated).
+- Additional Node Pools module.
+- Purpose:
+- Provide secure, integrated container platform.
+- AKS nodes in hub subnet; identity & ACR integration; LAW integration ready through diagnostics.
+
+Layer 6 – Data & private access
+- Scope: Storage, secrets, and private connectivity.
+- Key components:
+- Storage Accounts (logs, apps, backing stores).
+- Key Vaults (secrets, keys, certs).
+- Private DNS zones (e.g., privatelink.blob.core.windows.net, privatelink.vaultcore.azure.net, privatelink.azurewebsites.net).
+- Private DNS zone links to VNets.
+- Private Endpoints for Storage, KV, App, Function, etc.
+- Purpose:
+- Remove public exposure for PaaS resources.
+- Resolve all private endpoints inside hub/spokes via private DNS.
+- Centralize secrets in KV with identity‑based access.
+
+Layer 7 – PaaS & integration
+- Scope: App platform services.
+- Key components:
+- App Service Plans (Linux/Windows).
+- App Services (Web Apps) with identity + app settings.
+- Function Apps (runtime config + storage + identity).
+- Logic Apps Workflows.
+- Private Endpoints for App/Function via shared PE module (Layer 6).
+- Purpose:
+- Provide highly integrated PaaS base for APIs, functions, integration workflows.
+- Keep traffic private and governed via identity & network.
+
+Layer 8 – Protection & DR
+- Scope: Backup and recovery control.
+- Key components:
+- Recovery Services Vault(s).
+- VM backup policies (daily/weekly/monthly/yearly retention).
+- Protected VMs (backup association module).
+- Purpose:
+- Standardized backup policies per environment.
+- Simple mapping from VM IDs → protected items.
+- Separation of policy definition and protection assignment.
+
+Layer 9 – Monitoring & security posture
+- Scope: Observability and security monitoring.
+- Key components:
+- Log Analytics Workspace(s).
+- Application Insights (bound to LAW).
+- Diagnostic Settings for resources (VNet, Firewall, KV, etc.).
+- Metric Alerts (VM CPU, etc.).
+- Activity Log Alerts (policy changes, admin actions).
+- Purpose:
+- Centralized logging and telemetry.
+- Alerting on critical metrics and control‑plane actions.
+- Foundation for Sentinel / Defender integration.
+
+Layer 10 – Governance, cost & ops
+- Scope: FinOps + ops automation + local policy.
+- Key components:
+- Automation Accounts (identity‑enabled).
+- Subscription Budgets (threshold‑based notifications).
+- Extra Policy Assignments at subscription/RG scope (beyond MG layer).
+- Purpose:
+- Control and visibility on spend.
+- Operational automation base (runbooks, schedules).
+- Fine‑tune governance per subscription/env.
+
+1.3 Cross‑cutting standards
+- Mandatory tags:
+- Defined at env level (locals.mandatory_tags).
+- Passed to every module via input variable.
+- All resources merge mandatory + extra tags.
+- Config pattern:
+- *_m2tfvars maps in terraform.tfvars.
+- Modules stay generic; env files define intent.
+- Identity pattern:
+- UAMIs created in Layer 3.
+- Attached to VMs, AKS, App, Function, Logic Apps, Automation Accounts.
+- Used to access KV, Storage, ACR, etc., via RBAC/roles.
+

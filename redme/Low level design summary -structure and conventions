@@ -1,0 +1,416 @@
+- LLD structure (by layers, with key resources, variables, flows)
+- Concrete example flows (how objects connect)
+- A test diagram you can share with team (text description + shape hints)
+I’ll keep it detailed but still usable directly in docs.
+
+1. LLD structure and conventions
+1.1 Code structure
+Root layout
+enterprise-platform-automation/
+  envs/
+    dev/
+      main.tf
+      variables.tf
+      locals.tf
+      providers.tf
+      versions.tf
+      backend.tf
+      data.tf
+      terraform.tfvars
+    qa/
+    prod/
+  modules/
+    azurerm_management_group/
+    azurerm_management_group_policy_assignment/
+    azurerm_resource_group/
+    azurerm_virtual_network/
+    ...
+    azurerm_consumption_budget_subscription/
+
+
+Design conventions
+- Env layer (envs/<env>):
+- Owns: provider configuration, backend, locals (mandatory_tags), *_m2tfvars data, module wiring.
+- Does not define resources directly; only composes modules.
+- Module layer (modules/<name>):
+- Owns: 1 Azure resource type (or tightly related set).
+- Files:
+- variables.tf – contract
+- main.tf – resources and logic
+- locals.tf – derived values, tag merge
+- outputs.tf – IDs, names, key details
+- data.tf – data sources where necessary
+- versions.tf – provider constraints
+Tagging
+- At envs/<env>/locals.tf:
+locals {
+  mandatory_tags = {
+    environment = var.environment
+    owner       = var.owner
+    cost_center = var.cost_center
+    managed_by  = "terraform"
+  }
+}
+
+
+- In modules:
+variable "mandatory_tags" {
+  type = map(string)
+}
+
+variable "extra_tags" {
+  type    = map(string)
+  default = {}
+}
+
+locals {
+  tags = merge(
+    var.mandatory_tags,
+    var.extra_tags
+  )
+}
+
+resource "<azure_resource>" "this" {
+  # ...
+  tags = local.tags
+}
+
+
+
+2. LLD by layers (with wiring details)
+2.1 Layer 0 – Governance foundation
+Modules:
+- azurerm_management_group
+- azurerm_management_group_policy_assignment
+Inputs:
+envs/dev/variables.tf:
+- root_management_group_id : string
+- management_group_m2tfvars : map(object)
+- mg_policy_assignment_m2tfvars : map(object)
+Flow:
+- management_group_m2tfvars defines logical MG tree:
+management_group_m2tfvars = {
+  platform = {
+    display_name = "Platform"
+    parent_key   = "root"
+  }
+  landing_zones = {
+    display_name = "Landing Zones"
+    parent_key   = "root"
+  }
+}
+- module "management_group" turns this map into real MGs:
+- For each key (platform, landing_zones): creates azurerm_management_group.this[key].
+- Outputs management_group_ids : map<string,string>.
+- mg_policy_assignment_m2tfvars maps logical assignment names to MGs:
+mg_policy_assignment_m2tfvars = {
+  enforce_tags_platform = {
+    mg_key               = "platform"
+    policy_definition_id = "<policy-id>"
+    display_name         = "Enforce tags on platform"
+    parameters           = {}
+    enforcement_mode     = "Default"
+  }
+}
+- module "management_group_policy_assignment":
+- Receives management_groups_map = module.management_group.management_group_ids.
+- Resolves mg_key → real management_group_id.
+- Creates azurerm_management_group_policy_assignment.
+LLD:
+- Contract: MG definitions are always driven from *_m2tfvars maps, never hard‑coded.
+- Extensibility: Add new business units / landing zone MGs by editing terraform.tfvars.
+- Dependencies:
+- Layer 0 must be applied before any subscription‑level layers that rely on MG structure or top‑down policies.
+
+2.2 Layer 1 – Core platform (Hub)
+Modules:
+- azurerm_resource_group
+- azurerm_virtual_network
+- azurerm_subnet
+- azurerm_route_table
+- azurerm_route
+- azurerm_route_table_association
+- azurerm_public_ip
+- azurerm_network_watcher
+Key inputs:
+- hub_rg_name : string
+- hub_vnet_config : object
+- hub_subnets_m2tfvars : map
+- hub_route_tables_m2tfvars : map
+- hub_route_table_associations_m2tfvars : map
+- hub_public_ips_m2tfvars : map
+Flow (high‑level):
+- azurerm_resource_group module:
+- Creates rg-hub-dev.
+- Exposes name, id.
+- azurerm_virtual_network module:
+- Uses RG name, location.
+- Creates vnet-hub-dev with address space.
+- azurerm_subnet module:
+- Uses hub_subnets_m2tfvars, e.g.:
+hub_subnets_m2tfvars = {
+  firewall = { name = "AzureFirewallSubnet", address_prefix = "10.0.0.0/26" }
+  shared   = { name = "snet-shared-services", address_prefix = "10.0.1.0/24" }
+}
+- Creates each subnet.
+- Outputs subnet_ids : map<logical_key, id>.
+- Route tables and associations:
+- azurerm_route_table uses hub_route_tables_m2tfvars.
+- azurerm_route_table_association uses:
+- subnets = module.hub_subnets.subnet_ids
+- route_tables = module.hub_route_tables.route_table_ids
+- Associates logical subnet_key to route_table_key.
+- Public IP:
+- Creates PIPs for firewall/bastion etc.
+- Network watcher:
+- One per region, used for flow logs, diagnostics.
+LLD details:
+- Subnet IDs become a key dependency:
+- Used by firewall (Layer 2), AKS (Layer 5), Private endpoints (Layer 6), etc.
+- RG + VNet naming: centralized in tfvars to allow consistent names per env.
+
+2.3 Layer 2 – Network security & edge
+Modules:
+- azurerm_network_security_group
+- azurerm_nsg_association
+- azurerm_nsg_nic_association
+- azurerm_application_security_group
+- azurerm_asg_association
+- azurerm_firewall
+- azurerm_vnet_peering
+Key inputs:
+- hub_nsgs_m2tfvars – NSG name, rules, optional subnet_key.
+- hub_asgs_m2tfvars – logical ASGs (e.g., web/app/db).
+- asg_nic_associations_m2tfvars – ASG → NIC mapping.
+- nsg_nic_associations_m2tfvars – NSG → NIC mapping.
+- firewall_config – name, subnet_key, pip_key.
+- vnet_peerings_m2tfvars – hub ↔ spoke.
+Flow:
+- NSGs:
+- For each NSG:
+- Create azurerm_network_security_group.
+- Create rules from rules[].
+- NSG/Subnet association:
+- For each NSG where subnet_key != null:
+- Look up subnet_id = module.hub_subnets.subnet_ids[subnet_key].
+- Associate NSG to that subnet.
+- ASG + NIC associations:
+- ASG created from hub_asgs_m2tfvars.
+- NIC IDs (from Layer 4) later associated in a separate module using asg_nic_associations_m2tfvars.
+- Firewall:
+- Uses:
+- subnet_id = module.hub_subnets.subnet_ids[firewall_config.subnet_key].
+- public_ip_id = module.hub_public_ips.public_ip_ids[firewall_config.pip_key].
+- VNet peering:
+- Uses explicit VNet IDs from either hub/spoke modules or from tfvars.
+LLD considerations:
+- All network enforcement is decoupled: adding new app tier = add ASG + NSG rules; no module change.
+- Peering logic is kept generic: each entry describes direction and flags.
+
+2.4 Layer 3 – Identity & RBAC
+Modules:
+- azurerm_user_assigned_identity
+- azurerm_role_definition
+- azurerm_role_assignment
+Key inputs:
+- user_assigned_identities_m2tfvars – UAMIs for platform and apps.
+- custom_role_definitions_m2tfvars – optional custom roles.
+- role_assignments_m2tfvars – UAMI/user/group → role → scope.
+Flow:
+- user_assigned_identity:
+- Creates UAMIs in appropriate RG/location.
+- Export:
+- identity_ids
+- principal_ids
+- client_ids.
+- role_definition:
+- Creates custom roles at subscription/MG scope with permissions list.
+- role_assignment:
+- Bind principal_id (often UAMI principal) to role_definition_id at scope.
+LLD impact:
+- Identity reuse pattern:
+- Same UAMI can be attached to VM, AKS, App, Function, Logic App, Automation Account.
+- RBAC is centrally managed from tfvars, not hidden inside app modules.
+
+2.5 Layer 4 – Compute (IaaS)
+Modules:
+- azurerm_network_interface
+- azurerm_virtual_machine
+Key inputs:
+- vm_nics_m2tfvars – logical NICs with subnet/NSG/ASG references.
+- virtual_machines_m2tfvars – VM definitions (size, image, OS type, identity, NIC list).
+Flow:
+- NIC module:
+- For each vm_nics_m2tfvars[logical_nic]:
+- NIC in specified subnet (subnets[subnet_key]).
+- Optional NSG association at NIC level (if nsg_key set).
+- Optional first‑ASG association.
+- VM module:
+- Splits VM map into Linux and Windows sets.
+- For each:
+- Gathers NIC IDs using nic_keys.
+- Builds source_image_reference, os_disk.
+- Applies identity from identity block (UAMIs from Layer 3).
+- Applies mandatory_tags.
+LLD notes:
+- VM resources do not know UAMI details; they just receive identity object.
+- Everything is referential: change NIC/NSG/ASG identity without touching module logic.
+
+2.6 Layer 5 – Containers (AKS + ACR)
+Modules:
+- azurerm_container_registry
+- azurerm_kubernetes_cluster
+- azurerm_kubernetes_node_pool
+Key inputs:
+- acr_m2tfvars – multiple ACRs.
+- aks_clusters_m2tfvars – AKS definitions (node_pool, network, identity, ACR references).
+- aks_node_pools_m2tfvars – extra user node pools.
+Flow:
+- ACR:
+- Creates ACRs with tags and admin flag.
+- AKS:
+- Binds to VNet/subnet via vnet_subnet_key and subnets[..].
+- Network profile (CNI / kubenet) defined at tfvars.
+- Identity:
+- SystemAssigned or UserAssigned (UAMI from Layer 3).
+- Node resource group explicit or auto.
+- Node pools:
+- Create user node pools referencing aks_ids.
+LLD:
+- ACR ↔ AKS integration: either via role assignments (Layer 3) or manual.
+- AKS clusters are identity‑first and network‑bound to hub/resources.
+
+2.7 Layer 6 – Data & private access
+Modules:
+- azurerm_storage_account
+- azurerm_key_vault
+- azurerm_private_dns_zone
+- azurerm_private_dns_zone_link
+- azurerm_private_endpoint
+Key patterns:
+- Storage/KV purely from config, tagged.
+- Private DNS zones for every private endpoint type.
+- Zone links to hub/spoke VNets.
+- Private endpoints:
+- Input: target resource ID, subnet ID, subresource_names, DNS zone keys.
+- Output: private endpoint IDs.
+Flow:
+- PEs add private_dns_zone_group referencing DNS zones by logical keys.
+- All PEs reuse same module (including web apps, functions, SQL, etc.).
+
+2.8 Layer 7 – PaaS & integration
+Modules:
+- azurerm_app_service_plan
+- azurerm_app_service
+- azurerm_function_app
+- azurerm_logic_app_workflow
+- Reuse: azurerm_private_endpoint from Layer 6.
+Key points:
+- ASP module returns plan_ids.
+- Web Apps:
+- app_service_plans[app_service_plan_key] → plan ID.
+- Identity from UAMI map.
+- App settings from map, using KV/Storage/AppInsights outputs.
+- Functions:
+- Bind to ASP + Storage account.
+- Set runtime and managed identity.
+- Logic Apps:
+- Basic workflow resources, identity + tags.
+
+2.9 Layer 8 – Protection & DR
+Modules:
+- azurerm_recovery_services_vault
+- azurerm_backup_policy_vm
+- azurerm_backup_protected_vm
+Flow:
+- RSV created per environment.
+- Policies define backup schedule and retention.
+- Protected VMs map: vault_key + policy_key + vm_id.
+- Very clean: to add VM to backup → one new entry in vm_backup_protected_items_m2tfvars.
+
+2.10 Layer 9 – Monitoring & security posture
+Modules:
+- azurerm_log_analytics_workspace
+- azurerm_application_insights
+- azurerm_diagnostic_setting
+- azurerm_monitor_metric_alert
+- azurerm_monitor_activity_log_alert
+Flow:
+- LAW(s) per env.
+- AppInsights bound to LAW.
+- Diag settings use workspace_key to forward logs/metrics.
+- Metric alerts/Activity log alerts defined from tfvars; no module logic touched to expand coverage.
+
+2.11 Layer 10 – Governance, cost & ops
+Modules:
+- azurerm_automation_account
+- azurerm_consumption_budget_subscription
+- azurerm_policy_assignment (extra, non‑MG assignments)
+Flow:
+- Automation account with identity + tags.
+- Budgets per subscription with multiple notifications.
+- Extra policy assignments at sub/RG as needed (e.g., env‑specific restrictions).
+
+3. Test diagram (LLD visualization)
+Here’s a diagram idea you can implement in draw.io / Visio / Excalidraw.
+3.1 Logical diagram (per environment)
+Top block: Governance
+- Box: “Tenant Root MG”
+- Under it: “Platform MG”, “Landing Zones MG”, “Sandbox MG”
+- Arrow: Policies (Allowed locations, Tag enforcement) attached at MGs.
+Subscriptions layer
+- Box under Platform MG: “Hub Subscription”
+- Boxes under Landing Zones MG: “Spoke Sub 1 (App)”, “Spoke Sub 2 (Data)”, etc.
+Hub subscription (Layer 1–3)
+- Inside Hub subscription:
+- Resource Group: rg-hub-dev
+- VNet: vnet-hub-dev
+- Subnets:
+- AzureFirewallSubnet
+- GatewaySubnet
+- snet-shared-services
+- AzureBastionSubnet
+- NSGs, ASGs, Firewall resource
+- Log Analytics workspace, AppInsights
+- Storage, KV, DNS zones
+- AKS, App Service Plan, App Services, Functions, Logic Apps
+- RSV, Automation Account
+Spoke(s) (optional for diagram now)
+- Each spoke: VNet + subnets, peered to hub.
+Private connectivity
+- Lines from Storage, KV, App, Function, etc. → Private endpoint icon → Shared subnet → Private DNS zone.
+Identity
+- UAMI icons (per app/platform) next to VM/AKS/App/Func, connected to Key Vault / ACR / Storage.
+Monitoring & backup
+- All VMs → arrow to RSV.
+- All major resources → arrow to LAW via diag settings.
+- LAW → arrow to Alerts / Sentinel (future).
+3.2 Textual diagram (for docs)
+You can literally drop this into README:
+Layered view
+- Layer 0: Tenant → Management Groups → Policies
+- Layer 1: Hub RG + VNet + Subnets
+- Layer 2: NSG / ASG / Firewall / Peering
+- Layer 3: Identities + Roles
+- Layer 4: VMs (NIC + identity)
+- Layer 5: ACR + AKS
+- Layer 6: Storage + KV + PEs + Private DNS
+- Layer 7: App Service + Functions + Logic Apps (+ PEs)
+- Layer 8: RSV + Backup policies + Protected VMs
+- Layer 9: LAW + AppInsights + Diag + Alerts
+- Layer 10: Automation Account + Budgets + extra Policy Assignments
+
+
+4. How I’d position this LLD in docs
+You can split it like this in your repo:
+- docs/HLD.md – 1–2 pages high‑level (you already have most from previous answer).
+- docs/LLD.md – this layer‑wise breakdown with:
+- Module list
+- Inputs/outputs
+- Example tfvars snippets
+- Dependency arrows
+- docs/onboarding.md – the end‑to‑end app onboarding flow (already drafted, you can copy with tweaks).
+
+If you want, next step I can:
+- Turn this into actual LLD.md content with headings ready to paste; or
+- Design a very specific diagram layout with coordinates + shape suggestions for draw.io (e.g., “Row 1: MGs, Row 2: Subs, Row 3: Hub resources…”).
